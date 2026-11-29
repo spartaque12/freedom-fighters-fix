@@ -1,0 +1,8 @@
+build/
+dist/
+*.obj
+*.exp
+*.lib
+*.pdb
+src/dinput8.dll
+__pycache__/
