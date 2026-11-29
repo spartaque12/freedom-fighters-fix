@@ -9,7 +9,9 @@ precise frame limiter.
 
 ## Supported version
 
-- Tested with the **2003 retail `Freedom.Exe` (3,706,880 bytes)**.
+- Tested with the **2003 retail `Freedom.Exe` (3,706,880 bytes)**, the same executable
+  nemesis2000's widescreen fix supports. SHA-256:
+  `37E0B44E1418A10AE75E2E774A5529CC65B172BC7464107DCFF0D43AD2CE08A9`.
 - Other builds (Steam, GOG, other patches) are untested. The fix checks the exe's code bytes before
   patching anything; on an unknown build it leaves the game untouched and logs why
   (set `Log=1` in `ffhfr.ini`).
@@ -65,6 +67,12 @@ Requires Visual Studio 2022 Build Tools with the x86 compiler. Run `build.cmd`; 
 
 Reverse-engineering notes (addresses, structures, the frame loop, hero movement, bullets) are in
 [docs/RE.md](docs/RE.md).
+
+## AI usage
+
+This fix was developed with an AI coding assistant (Anthropic's Claude, via Claude Code). The
+assistant did the reverse engineering, wrote the code and wrote this documentation, under the
+author's direction. The author tested the result in game.
 
 ## License
 
