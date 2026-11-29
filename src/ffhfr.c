@@ -1,6 +1,7 @@
 /* Freedom Fighters (2003) high frame rate fix, loaded as a dinput8.dll proxy.
  * Frame-rate fixes (this file, weapon.c) + ImGui settings window (ui.cpp).
- * Addresses are for Freedom.Exe 3,706,880 bytes, base 0x400000 (see docs/RE.md). */
+ * Supports two Freedom.Exe builds, picked from the PE header (see the Sites table and docs/RE.md):
+ * the 2003 retail exe (3,706,880 bytes) and the 2021 GOG re-release (3,353,080 bytes, ASLR). */
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
 #include <math.h>
@@ -10,14 +11,23 @@
 #include <string.h>
 #include "ffhfr.h"
 
-#define VT_UPDATETIME   0x71A25C  /* ZSysInterfaceWintel vtable slot -> ZSys::UpdateTime */
-#define FN_UPDATETIME   0x5D44C0
-#define HERO_K_IMM      0x4C57D1  /* imm32 of "push 0x3E000000" (0.125f) in ZFFHeroMovement::Step */
-#define HERO_SPEED_SCL  0x7083C0  /* 480.0f, only reader is 0x4C5808 */
-#define SYS_FREQ        0x5C      /* float counter frequency */
-#define SYS_DT          0x4C      /* float frame dt = ticks/1024 */
-#define SYS_USEQPC      0x27A5    /* byte */
-#define SYS_LASTCOUNT   0x2CE0    /* int64 */
+static const BYTE retail_k_guard[] = { 0x68, 0x00, 0x00, 0x00, 0x3E };              /* push 0.125f */
+static const BYTE gog_k_guard[] = { 0xC7, 0x04, 0x24, 0x00, 0x00, 0x00, 0x3E };     /* mov [esp], 0.125f */
+static const BYTE retail_hit_head[] = { 0x6A, 0xFF, 0x68, 0x9B, 0xEE, 0x6E, 0x00 }; /* fixed base, imm ok */
+static const BYTE gog_hit_head[] = { 0x55, 0x8B, 0xEC, 0x6A, 0xFF };                /* push ebp; mov ebp,esp; push -1 */
+
+static const Sites builds[] = {
+    {   "retail 2003", 0x21544C66, 0x4A6000,
+        0x31A25C, 0x1D44C0, 0x4C, 0x5C, 0x27A5, 0x2CE0, 0,
+        0xC57D1, retail_k_guard, sizeof retail_k_guard, 1, 0x3083C0, 0, 1.0f,
+        0x21558, 0x68, 0x315D60, 0x15E8B0,
+        0x20B20, retail_hit_head, sizeof retail_hit_head, 0x48, 0x84 },
+    {   "GOG 2021", 0x6012DF0F, 0x44D000,
+        0x277990, 0x20F70, 0x48, 0x58, 0x1E90, 0x23C6, 0x21E9E,
+        0x1E5766, gog_k_guard, sizeof gog_k_guard, 3, 0x1E57CA, 0x280A5C, 60.0f,
+        0xB8F7C, 0x65, 0x287254, 0x6EC60,
+        0xBA2C0, gog_hit_head, sizeof gog_hit_head, 0x44, 0x81 },
+};
 
 typedef void (__fastcall *UpdateTimeFn)(void *sys, void *edx);
 typedef HRESULT (WINAPI *DI8CreateFn)(HINSTANCE, DWORD, REFIID, LPVOID *, LPUNKNOWN);
@@ -26,7 +36,10 @@ Config g_cfg;
 char g_game_dir[MAX_PATH];
 static char ini_path[MAX_PATH];
 
-static const UpdateTimeFn orig_update = (UpdateTimeFn)FN_UPDATETIME;
+const Sites *g_sites;
+BYTE *g_base;
+static UpdateTimeFn orig_update;
+static float hero_K_cell = 8.0f;   /* GOG: the speed scale's 8.0f operand now points here */
 static int patched, qpc_done;
 static LARGE_INTEGER qpf, next_frame;
 static HANDLE timer;
@@ -40,10 +53,10 @@ void logmsg(const char *fmt, ...)
     fflush(logfile);
 }
 
-int make_writable(DWORD addr, SIZE_T len)
+int make_writable(void *addr, SIZE_T len)
 {
     DWORD old;
-    return VirtualProtect((void *)addr, len, PAGE_EXECUTE_READWRITE, &old);
+    return VirtualProtect(addr, len, PAGE_EXECUTE_READWRITE, &old);
 }
 
 void cfg_defaults(Config *c)
@@ -164,9 +177,9 @@ static void __fastcall hook_update_time(void *sys, void *edx)
     if (g_cfg.use_qpc && !qpc_done) {   /* seed the game's own QPC path so the first delta is sane */
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
-        *(float *)(s + SYS_FREQ) = (float)qpf.QuadPart;
-        *(LONGLONG *)(s + SYS_LASTCOUNT) = now.QuadPart;
-        *(BYTE *)(s + SYS_USEQPC) = 1;
+        *(float *)(s + g_sites->sys_freq) = (float)qpf.QuadPart;
+        *(LONGLONG *)(s + g_sites->sys_lastcount) = now.QuadPart;
+        *(BYTE *)(s + g_sites->sys_useqpc) = 1;
         qpc_done = 1;
         logmsg("switched game timer to QPC, freq %lld\n", qpf.QuadPart);
     }
@@ -175,9 +188,10 @@ static void __fastcall hook_update_time(void *sys, void *edx)
 
     {
         float k = 0.125f, K = 480.0f;   /* the originals, restored when the fix is off */
-        if (g_cfg.fix_hero) hero_coeffs(*(float *)(s + SYS_DT), &k, &K);
-        *(float *)HERO_K_IMM = k;
-        *(float *)HERO_SPEED_SCL = K;
+        if (g_cfg.fix_hero) hero_coeffs(*(float *)(s + g_sites->sys_dt), &k, &K);
+        *(float *)AT(g_sites->hero_k_imm) = k;
+        if (g_sites->hero_K_orig) hero_K_cell = K / g_sites->hero_K_div;   /* GOG: 60 * cell */
+        else *(float *)AT(g_sites->hero_K) = K;
     }
 
     weapon_frame();
@@ -190,19 +204,38 @@ static void __fastcall hook_update_time(void *sys, void *edx)
             int h, rh;
             weapon_stats(&h, &rh);
             logmsg("fps %d  dt %.4f  k %.4f  K %.1f  bullet hits %d (repeat %d)\n", frames,
-                   *(float *)(s + SYS_DT), *(float *)HERO_K_IMM, *(float *)HERO_SPEED_SCL, h, rh);
+                   *(float *)(s + g_sites->sys_dt), *(float *)AT(g_sites->hero_k_imm),
+                   g_sites->hero_K_orig ? hero_K_cell * g_sites->hero_K_div : *(float *)AT(g_sites->hero_K), h, rh);
             frames = 0;
             last_log = now;
         }
     }
 }
 
-static int is_known_exe(void)
+/* Pick the build from the loaded exe's PE header, then check its code bytes before patching. */
+static const Sites *detect_build(void)
+{
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)g_base;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(g_base + dos->e_lfanew);
+    int i;
+    for (i = 0; i < (int)(sizeof builds / sizeof builds[0]); i++)
+        if (nt->FileHeader.TimeDateStamp == builds[i].stamp && nt->OptionalHeader.SizeOfImage == builds[i].image_size)
+            return &builds[i];
+    logmsg("exe: unknown build (stamp %08lx, image size %lx)\n", nt->FileHeader.TimeDateStamp,
+           nt->OptionalHeader.SizeOfImage);
+    return NULL;
+}
+
+static int is_known_exe(const Sites *b)
 {
     __try {
-        return *(DWORD *)VT_UPDATETIME == FN_UPDATETIME &&
-               memcmp((void *)(HERO_K_IMM - 1), "\x68\x00\x00\x00\x3E", 5) == 0 &&
-               *(float *)HERO_SPEED_SCL == 480.0f;
+        if (*(DWORD *)AT(b->vt_update) != (DWORD)AT(b->fn_update)) return 0;
+        if (memcmp(AT(b->hero_k_imm - b->hero_k_guard_back), b->hero_k_guard, b->hero_k_guard_len)) return 0;
+        if (b->hero_K_orig) {   /* GOG: "mulss xmm1,[8.0f]" whose operand we redirect */
+            if (*(DWORD *)AT(b->hero_K) != (DWORD)AT(b->hero_K_orig) || *(float *)AT(b->hero_K_orig) != 8.0f) return 0;
+        } else if (*(float *)AT(b->hero_K) != 480.0f) return 0;
+        if (b->cap_ja && memcmp(AT(b->cap_ja), "\x77\xC0", 2)) return 0;
+        return 1;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return 0;
     }
@@ -225,34 +258,46 @@ static void install(void)
     }
     QueryPerformanceFrequency(&qpf);
 
-    /* The widescreen fix (ffw.dll) is normally loaded by its d3d8.dll proxy. If another d3d8.dll
-     * (dgVoodoo, d3d8to9...) replaced that proxy, load it here. Otherwise this is a no-op. */
-    {
-        char ffw[MAX_PATH];
-        sprintf(ffw, "%sffw.dll", g_game_dir);
-        if (GetFileAttributesA(ffw) != INVALID_FILE_ATTRIBUTES && !GetModuleHandleA("ffw.dll"))
-            logmsg("widescreen fix ffw.dll %s\n", LoadLibraryA(ffw) ? "loaded" : "failed to load");
-    }
-
     hero_coeffs(1.0f / 60.0f, &k, &K);   /* self-check: 60 fps must reproduce the original */
     if (fabsf(k - 0.125f) > 1e-6f || fabsf(K - 480.0f) > 1e-2f) {
         logmsg("self-check failed k=%f K=%f, not patching\n", k, K);
         return;
     }
-    if (!is_known_exe()) {   /* only patch the exe these addresses were mapped from */
+    g_base = (BYTE *)GetModuleHandleA(NULL);
+    g_sites = detect_build();
+    if (!g_sites || !is_known_exe(g_sites)) {   /* only patch the builds these sites were mapped from */
         logmsg("unknown Freedom.Exe build, not patching\n");
+        g_sites = NULL;
         return;
     }
+    logmsg("exe: %s, base %p\n", g_sites->name, g_base);
+
+    /* The widescreen fix (ffw.dll) patches fixed retail addresses, so it must never load into the
+     * GOG build (it crashes it at startup). It is normally loaded by its own d3d8.dll proxy; if
+     * another d3d8.dll (dgVoodoo, d3d8to9...) replaced that proxy, load it here, retail only. */
+    if (g_sites == &builds[0]) {
+        char ffw[MAX_PATH];
+        sprintf(ffw, "%sffw.dll", g_game_dir);
+        if (GetFileAttributesA(ffw) != INVALID_FILE_ATTRIBUTES && !GetModuleHandleA("ffw.dll"))
+            logmsg("widescreen fix ffw.dll %s\n", LoadLibraryA(ffw) ? "loaded" : "failed to load");
+    }
+    orig_update = (UpdateTimeFn)AT(g_sites->fn_update);
 
     timer = CreateWaitableTimerExW(NULL, NULL, 0x2 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
     if (!timer) timer = CreateWaitableTimerW(NULL, FALSE, NULL);
 
-    if (!make_writable(HERO_K_IMM, 4) || !make_writable(HERO_SPEED_SCL, 4) ||
-        !make_writable(VT_UPDATETIME, 4)) {
+    if (!make_writable(AT(g_sites->hero_k_imm), 4) || !make_writable(AT(g_sites->hero_K), 4) ||
+        !make_writable(AT(g_sites->vt_update), 4) || (g_sites->cap_ja && !make_writable(AT(g_sites->cap_ja), 2))) {
         logmsg("VirtualProtect failed, not patching\n");
         return;
     }
-    *(DWORD *)VT_UPDATETIME = (DWORD)hook_update_time;
+    if (g_sites->hero_K_orig) *(DWORD *)AT(g_sites->hero_K) = (DWORD)&hero_K_cell;
+    if (g_sites->cap_ja) {   /* GOG: the frame loop spins until 16 ms have passed; our limiter owns the rate */
+        memcpy(AT(g_sites->cap_ja), "\x90\x90", 2);
+        FlushInstructionCache(GetCurrentProcess(), AT(g_sites->cap_ja), 2);
+        logmsg("removed the built-in 62.5 fps cap\n");
+    }
+    *(DWORD *)AT(g_sites->vt_update) = (DWORD)hook_update_time;
     patched = 1;
     logmsg("installed: FpsLimit %.2f FixHeroSpeed %d UseQPC %d\n",
            g_cfg.fps_limit, g_cfg.fix_hero, g_cfg.use_qpc);

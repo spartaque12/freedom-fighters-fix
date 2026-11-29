@@ -20,12 +20,8 @@
 #include <string.h>
 #include "ffhfr.h"
 
-#define REHIT_CLEAR      0x421558   /* mov dword ptr [esi+0x68], 0 (7 bytes) */
-#define VT_SHOT_INTERVAL 0x715D60   /* ZItemTemplateWeapon vt+0x338 */
-#define FN_SHOT_INTERVAL 0x55E8B0   /* fld [ecx+0xC0]; ret */
-#define FN_PROJ_HIT      0x420B20   /* ZGEOM_Projectile hit processing, thiscall(proj, ray*), ret 4 */
-
-static const BYTE rehit_orig[7] = { 0xC7, 0x46, 0x68, 0x00, 0x00, 0x00, 0x00 };
+/* Sites come from g_sites (ffhfr.c): retail 0x421558 / 0x715D60 / 0x55E8B0 / 0x420B20. */
+static BYTE rehit_orig[7] = { 0xC7, 0x46, 0x00, 0x00, 0x00, 0x00, 0x00 };   /* [2] = field offset */
 static const BYTE rehit_nops[7] = { 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90 };
 static int rehit_ok, rehit_applied = -1;
 
@@ -47,9 +43,9 @@ static float __fastcall hook_shot_interval(void *tmpl, void *edx)
 
 static void __fastcall hook_proj_hit(void *proj, void *edx, void *ray)
 {
-    DWORD target = *(DWORD *)((char *)ray + 0x48);
+    DWORD target = *(DWORD *)((char *)ray + g_sites->ray_hit_off);
     DWORD now = GetTickCount();
-    DWORD act = *(DWORD *)((char *)proj + 0x84);
+    DWORD act = *(DWORD *)((char *)proj + g_sites->proj_act_off);
     int i;
     hits++;
     for (i = 0; i < 64; i++)
@@ -77,28 +73,28 @@ void weapon_frame(void)
 {
     int want = g_cfg.fix_bullet_rehit != 0;
     if (!rehit_ok || want == rehit_applied) return;
-    memcpy((void *)REHIT_CLEAR, want ? rehit_nops : rehit_orig, 7);
-    FlushInstructionCache(GetCurrentProcess(), (void *)REHIT_CLEAR, 7);
+    memcpy(AT(g_sites->rehit), want ? rehit_nops : rehit_orig, 7);
+    FlushInstructionCache(GetCurrentProcess(), AT(g_sites->rehit), 7);
     rehit_applied = want;
     logmsg("weapon: bullet re-hit fix %s\n", want ? "on" : "off");
 }
 
 static void install_hit_counter(void)
 {
-    static const BYTE head[7] = { 0x6A, 0xFF, 0x68, 0x9B, 0xEE, 0x6E, 0x00 };   /* push -1; push imm32 */
-    BYTE *tramp;
-    if (memcmp((void *)FN_PROJ_HIT, head, 7) != 0) return;
-    tramp = (BYTE *)VirtualAlloc(NULL, 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!tramp || !make_writable(FN_PROJ_HIT, 7)) return;
-    memcpy(tramp, head, 7);                                     /* both instructions are position-independent */
-    tramp[7] = 0xE9;
-    *(DWORD *)(tramp + 8) = (FN_PROJ_HIT + 7) - (DWORD)(tramp + 12);
+    const BYTE *head = g_sites->hit_head;
+    int n = g_sites->hit_head_len, i;
+    BYTE *fn = AT(g_sites->fn_proj_hit), *tramp;
+    if (n < 5 || memcmp(fn, head, n) != 0) return;
+    tramp = (BYTE *)VirtualAlloc(NULL, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!tramp || !make_writable(fn, n)) return;
+    memcpy(tramp, head, n);                 /* the head instructions run unchanged from here */
+    tramp[n] = 0xE9;
+    *(DWORD *)(tramp + n + 1) = (DWORD)(fn + n) - (DWORD)(tramp + n + 5);
     proj_hit_tramp = (ProjHitFn)tramp;
-    *(BYTE *)FN_PROJ_HIT = 0xE9;
-    *(DWORD *)(FN_PROJ_HIT + 1) = (DWORD)hook_proj_hit - (FN_PROJ_HIT + 5);
-    *(BYTE *)(FN_PROJ_HIT + 5) = 0x90;
-    *(BYTE *)(FN_PROJ_HIT + 6) = 0x90;
-    FlushInstructionCache(GetCurrentProcess(), (void *)FN_PROJ_HIT, 7);
+    fn[0] = 0xE9;
+    *(DWORD *)(fn + 1) = (DWORD)hook_proj_hit - (DWORD)(fn + 5);
+    for (i = 5; i < n; i++) fn[i] = 0x90;
+    FlushInstructionCache(GetCurrentProcess(), fn, n);
     logmsg("weapon: hit counter installed\n");
 }
 
@@ -114,17 +110,18 @@ void weapon_install(void)
         return;
     }
 
-    if (memcmp((void *)REHIT_CLEAR, rehit_orig, 7) == 0 && make_writable(REHIT_CLEAR, 7)) {
+    rehit_orig[2] = g_sites->rehit_field;
+    if (memcmp(AT(g_sites->rehit), rehit_orig, 7) == 0 && make_writable(AT(g_sites->rehit), 7)) {
         rehit_ok = 1;
         weapon_frame();
     } else {
         logmsg("weapon: re-hit byte guard failed\n");
     }
 
-    if (*(DWORD *)VT_SHOT_INTERVAL == FN_SHOT_INTERVAL &&
-        memcmp((void *)FN_SHOT_INTERVAL, "\xD9\x81\xC0\x00\x00\x00\xC3", 7) == 0 &&
-        make_writable(VT_SHOT_INTERVAL, 4)) {
-        *(DWORD *)VT_SHOT_INTERVAL = (DWORD)hook_shot_interval;
+    if (*(DWORD *)AT(g_sites->vt_interval) == (DWORD)AT(g_sites->fn_interval) &&
+        memcmp(AT(g_sites->fn_interval), "\xD9\x81\xC0\x00\x00\x00\xC3", 7) == 0 &&
+        make_writable(AT(g_sites->vt_interval), 4)) {
+        *(DWORD *)AT(g_sites->vt_interval) = (DWORD)hook_shot_interval;
         logmsg("weapon: refire hook installed\n");
     } else {
         logmsg("weapon: refire byte guard failed\n");

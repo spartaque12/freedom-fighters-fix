@@ -327,3 +327,44 @@ Implemented in `src/weapon.c`. ✔ = re-checked.
 **Damage receivers**: ZFFActor (vtable 0x706760) ProjectileHit vt+0x6CC = 0x4A2680, ApplyDamage(DamageInfo*) vt+0x6C8 = 0x4A2110 (`[info+0x28]` damage, `[info+8]` type). ZFFHERO ProjectileHit vt+0x670 = 0x4AB7E0 (armor `+0x854`), DamageInfo vt+0x66C = 0x4ABC10, health apply 0x4AB4A0.
 
 **Not traced yet**: hero auto-aim convergence (AutoAimAngle, AutoAimTargetRef 0x4A54F5, weapon aim setter vt+0x32C), AI reaction/aim timers, and the fire/molotov/explosion damage boxes (DamageBox.cpp, FireDamageBox, Explode.cpp around 0x45D000 and 0x48D000–0x492000). Those are the likeliest place for a per-frame damage tick if bullets turn out not to be the whole story.
+
+## 11. GOG re-release build
+
+`Freedom.Exe` 3,353,080 bytes, PE TimeDateStamp 0x6012DF0F, SizeOfImage 0x44D000, SHA-256 EAEAB2ED…506F.
+A full rebuild with a modern MSVC: **ASLR on** (has `.reloc`), SSE floating point, and byte-packed
+structs, so most field offsets moved by small, non-constant amounts. All values below are **RVAs**
+(module base + rva). Everything here was read in disassembly and confirmed at runtime by the fix.
+None of the frame-rate bugs were fixed in the re-release.
+
+| Item | Retail VA | GOG RVA |
+|---|---|---|
+| ZSysInterfaceWintel vtable (RTTI `.?AVZSysInterfaceWintel@@`) | 0x71A100 | 0x277834 |
+| UpdateTime vtable slot (+0x15C) / function | 0x71A25C / 0x5D44C0 | 0x277990 / 0x20F70 |
+| GetTime slot (+0x160) / function (`ret 4`) | 0x71A260 / 0x5D57E0 | 0x277994 / 0x21250 |
+| CalibrateTimer (only runs when freq == 0) | 0x5D5BC0 | 0x20060 |
+| GetCycles slot | vt+0x1C4 | vt+0x1C8 |
+| g_pSys | 0x78D0AC | 0x30039C |
+| ZSys::Frame | 0x5D42E0 | 0x21D30 |
+| 62.5 fps cap: spin until 16 ms (`ja` after `comisd`, double 0.016 at 0x2785E0) | — | 0x21E9E (`77 C0`) |
+| Hero estimator: 0.125f immediate | 0x4C57D1 (`push imm`) | 0x1E5766 (`mov [esp], imm`) |
+| Hero estimator: speed scale | `fmul [480.0f]` 0x7083C0 | `mulss [60.0f]` then `mulss [8.0f]`; disp32 of the 8.0f operand at 0x1E57CA → 0x280A5C (both constants shared) |
+| ZFFHeroMovement::Step | 0x4C5760 | 0x1E56F0 |
+| Bullet re-hit clear `mov [esi+X],0` | 0x421558 (X=0x68) | 0xB8F7C (X=0x65) |
+| ZItemTemplateWeapon vtable / interval slot (+0x338) / getter | 0x715A28 / 0x715D60 / 0x55E8B0 | 0x286F1C / 0x287254 / 0x6EC60 |
+| Projectile hit processing | 0x420B20 | 0xBA2C0 (head `55 8B EC 6A FF` is position-independent) |
+
+ZSysInterfaceWintel fields (retail → GOG): ticks this/prev frame +0x44/+0x48 → +0x40/+0x44; frame dt
+float +0x4C → +0x48; tick base +0x50 → +0x4C; counter frequency +0x5C → +0x58; engine DB +0xA0 → +0x9B;
+time multiplier +0x2448 → +0x1B40; wall-dt mode +0x2467 → +0x1B5C; use-QPC +0x27A5 → +0x1E90;
+last counter +0x2CE0 → +0x23C6; smoothed dt +0x2CE8 → +0x23CE; skip-update +0x2F08 → +0x25E8.
+
+Other GOG fields: ZFFHeroMovement smoothed vec3 +0x53F (retail +0x544), hero ptr +0x36D (+0x370);
+hero flags +0x417 (+0x450); projectile ignore-once +0x65 (+0x68), activation time +0x81 (+0x84,
+inferred); ray hit ref +0x44 (+0x48).
+
+The re-release still defaults to the Sleep-calibrated rdtsc clock. `DisableVSync`,
+`EnableTripleBuffering` and `ShowFrameRate` are still read; the ini lives under the user's profile
+(`SHGetKnownFolderPath` + `\IO Interactive\Freedom Fighters\`). Launcher.exe does not load dinput8.
+
+**The widescreen fix (ffw.dll) must not load into the GOG exe**: it patches fixed retail addresses
+and crashes the re-release at startup. The fix loads ffw.dll itself only for the retail build.
